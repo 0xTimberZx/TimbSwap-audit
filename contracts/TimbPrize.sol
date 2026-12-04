@@ -11,6 +11,11 @@ using SafeERC20 for IERC20;
 
 // ─── Interfaces ──────────────────────────────────────────────────────────
 
+/// @notice ActivityClock: told each time a segment starts (game clock gate).
+interface IActivityClockSignal {
+    function onSegmentStart() external;
+}
+
 interface IPrizeEscrow {
     // NOTE: 3-arg signature matching PrizeEscrow.pay(to, amount, round).
     // The old 2-arg interface declaration had a selector mismatch that made
@@ -197,6 +202,15 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     /// @notice Current accumulated rewards (live prize pot, in ETH wei).
     uint256 public currentAccumulatedRewards;
 
+    /// @notice The pot as it stood when the round's final segment armed its VRF
+    ///         draw. Once that word lands the winning string is knowable before
+    ///         the lock, so a known winner could push recyclable winnings, lapse
+    ///         shares or LP fees into the pot they are about to collect. The round
+    ///         pays from this snapshot (plus the settle-time yield harvest, which no
+    ///         caller can trigger); anything credited after the arm rolls to the
+    ///         next round. Zero outside the final segment's arm-to-lock gap.
+    uint256 public armedPot;
+
     /// @notice Undistributed winnings documented for winners pending claim.
     uint256 public gameUnclaimed_winningsPool;
 
@@ -245,10 +259,20 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     ///         PrizeEscrow.retiredPrize / GameRegistry.retired.
     bool public retired;
 
+    /// @notice Game clock the emission contracts read (address(0) = none).
+    ///         Told each time a segment starts, so emissions freeze while the
+    ///         game is stalled and resume when it moves again.
+    address public activityClock;
+
+    /// @notice Gas forwarded to the clock signal. A clock that fails inside it
+    ///         is skipped; settlement never waits on the clock.
+    uint256 public constant CLOCK_SIGNAL_GAS = 80_000;
+
     // ─── Events ──────────────────────────────────────────────────────────────
 
     event GameStarted(uint256 timestamp);
     event RoundStarted(uint256 indexed round, uint256 timestamp);
+    event ActivityClockSet(address indexed clock);
     event SegmentAdvanced(uint256 indexed round, uint256 segment, uint256 timestamp);
     event ScrollNudged(uint256 newPosition, uint256 indexed round, uint256 segment);
     event PositionFrozen(uint256 indexed round, uint256 position, bytes6 winningString);
@@ -294,6 +318,9 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     event EligibleRegistrySet(address indexed registry);
     event GameRegistrySet(address indexed registry);
     event PrizeEscrowSet(address indexed escrow);
+    /// @notice ETH credited to the pot after the final segment armed, rolled to
+    ///         the next round instead of the round being settled.
+    event LateInflowDeferred(uint256 indexed round, uint256 amount);
     event YieldVaultSet(address indexed vault);
     event PrizeRetired();
     event SegmentArmed(uint256 indexed round, uint256 indexed segment, uint256 requestId);
@@ -320,6 +347,7 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     error SettlementPaused();
     error InsufficientPotBalance();
     error SettlingDigit();
+    error ClockSignalGas();
 
     // ─── Modifiers ────────────────────────────────────────────────────────────
     // (No onlySettler — settleSegment() is permissionless; `settler` remains
@@ -369,6 +397,7 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
         currentRound     = 1;
         currentSegment   = 1;
         segmentStartTime = block.timestamp;
+        _signalClock();
 
         // Reset digit counters for round 1
         for (uint256 i = 1; i <= SEGMENTS_PER_ROUND; i++) {
@@ -456,6 +485,19 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     function _nextSegmentStart() internal view returns (uint256) {
         uint256 gridNext = segmentStartTime + SEGMENT_DURATION;
         return block.timestamp > gridNext + GRID_GRACE ? block.timestamp : gridNext;
+    }
+
+    /// @dev Tell the game clock a segment just started. Gas-capped and
+    ///      try/caught: a broken clock can never block settlement. The caller
+    ///      must leave enough gas for the full stipend, so nobody can starve
+    ///      the signal on purpose. A missed signal only keeps emissions frozen
+    ///      longer (the clock cuts the stretch out at the next signal); it can
+    ///      never pay out a stall.
+    function _signalClock() internal {
+        address c = activityClock;
+        if (c == address(0)) return;
+        if (gasleft() < CLOCK_SIGNAL_GAS + CLOCK_SIGNAL_GAS / 63 + 5_000) revert ClockSignalGas();
+        try IActivityClockSignal(c).onSegmentStart{gas: CLOCK_SIGNAL_GAS}() {} catch {}
     }
 
     function _isInSettlementWindow() internal view returns (bool) {
@@ -549,6 +591,10 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
             // counter, so no post-arm nudge can steer the winning char's class.
             segmentArmedIsLetter[currentSegment] =
                 (segmentDigitCounter[currentSegment] % 36) < 26;
+            // Final segment: freeze the pot this round pays out (see armedPot).
+            if (currentSegment == SEGMENTS_PER_ROUND) {
+                armedPot = currentAccumulatedRewards;
+            }
             // Arm: fire the draw now that the interaction window has closed. The
             // word is unknowable until its callback lands.
             uint256 reqId = entropy.requestFor(salt);
@@ -564,6 +610,7 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
             _lockCurrentSegment(salt);
             currentSegment++;
             segmentStartTime = _nextSegmentStart();
+            _signalClock();
             emit SegmentAdvanced(currentRound, currentSegment, block.timestamp);
         } else {
             // Final segment — lock and settle round.
@@ -575,8 +622,17 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     function _settleRound() internal {
         uint256 round = currentRound;
 
+        // Inflows credited after the final segment armed (recycled winnings,
+        // lapse shares, LP fees, top-ups) are deferred to the next round: by
+        // now the winning word may already be public. The pot only grows, so
+        // the current value is never below the snapshot.
+        uint256 deferred = currentAccumulatedRewards - armedPot;
+        armedPot = 0;
+
         // 4th pot source: harvest active-escrow yield BEFORE the split so
-        // this round's winners benefit from this round's accrual.
+        // this round's winners benefit from this round's accrual. The harvest
+        // is internal to settlement (the vault's harvest is onlyTimbPrize), so
+        // it stays in this round's pot.
         _harvestYield(round);
 
         bytes6 winningString = _buildWinningString();
@@ -586,7 +642,7 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
         (address[] memory winners, uint256 winnerCount) =
             _findVerifiedWinners(round, winningString);
 
-        _distributePotAndRecord(round, winners, winnerCount);
+        _distributePotAndRecord(round, winners, winnerCount, deferred);
 
         // §14: tell the registry who won so it can push those tickets'
         // forfeiture anchor past the 2-round prize-claim window — a winner's
@@ -632,6 +688,7 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
         currentRound++;
         currentSegment   = 1;
         segmentStartTime = nextStart;
+        _signalClock();
         for (uint256 i = 1; i <= SEGMENTS_PER_ROUND; i++) {
             // Seed the new counter to the index of this round's locked char so
             // the live meter (ALPHABET[counter % 36]) opens on that exact char.
@@ -797,9 +854,10 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
     function _distributePotAndRecord(
         uint256 round,
         address[] memory winners,
-        uint256 winnerCount
+        uint256 winnerCount,
+        uint256 deferred
     ) internal {
-        uint256 pot = currentAccumulatedRewards;
+        uint256 pot = currentAccumulatedRewards - deferred;
         uint256 perWinner;
         uint256 remainder;
 
@@ -829,13 +887,14 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
         roundRemainder[round]       = remainder;
 
         gameUnclaimed_winningsPool += totalPaid;
-        currentAccumulatedRewards   = remainder; // r snowballs to next round
+        currentAccumulatedRewards   = remainder + deferred; // r + post-arm inflows roll to next round
 
         // Surface the carry so off-chain analytics can show how much the pot is
         // rolling forward. Accounting-only: the ETH already lives in PrizeEscrow,
         // so this is the settlement-time counterpart to the Deposited event that
         // real top-ups (seeds, yield harvest) fire.
         if (remainder > 0) emit PotCarried(round, remainder, winnerCount);
+        if (deferred > 0) emit LateInflowDeferred(round, deferred);
     }
 
     /**
@@ -1078,6 +1137,14 @@ contract TimbPrize is Ownable2Step, ReentrancyGuard {
         if (_escrow == address(0)) revert ZeroAddress();
         prizeEscrow = _escrow;
         emit PrizeEscrowSet(_escrow);
+    }
+
+    /// @notice Set the game clock told at each segment start (address(0) = none).
+    ///         Deploy an ActivityClock bound to this prize, set it here, then
+    ///         point the emission contracts at it with their setActivityClock.
+    function setActivityClock(address _clock) external onlyOwner {
+        activityClock = _clock;
+        emit ActivityClockSet(_clock);
     }
 
     /// @notice Set the yield vault (address(0) disables the yield source).
