@@ -33,7 +33,7 @@ Please keep these in P0 and review them lightly, but only if that doesn't change
 | Contract | Why | nSLOC |
 |---|---|---|
 | `GasFaucet` | Pays players a daily gas top-up per active ticket, from ETH the team funds. It holds no player deposits. | 267 |
-| `EligibleTokenRegistry` | Owner-set list of tokens whose swaps can nudge the game; read by the router and the prize | 94 |
+| `EligibleTokenRegistry` | Owner-set list of tokens whose swaps can nudge the game; read by the router (`TimbPrize` stores the address but does not call it) | 94 |
 | `scripts/PotCarry.sol` | Moves an unpaid pot between game generations (a migration, not used at launch) | 121 |
 | `scripts/FreshEntropy.sol` | Re-points a prize to a new entropy source in a migration | 11 |
 
