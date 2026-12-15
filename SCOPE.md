@@ -50,7 +50,7 @@ About 493 nSLOC.
 
 - Ticket: 0.001 ETH, refundable. ETH only.
 - Protocol cut: 0.
-- Refund window: 6 rounds. Lapsed principal goes 100% to the pot.
+- Refund window: 12 rounds (about 3 days), set at deploy with `setRefundWindowRounds(12)` before any ticket exists; the same 12 carries into the TIMBS launch. A late winner's deadline is at most 14 rounds after their last eligible round. Lapsed principal goes 100% to the pot.
 - Extra rounds: free, up to 6.
 - Max entrants per string: 100.
 - Free nudges: 10 per ticket per segment; any wallet can take up to 3 a segment from a public pool that grows by 10 per ticket in play.
