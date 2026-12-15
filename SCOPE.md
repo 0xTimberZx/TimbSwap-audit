@@ -1,6 +1,6 @@
 # Audit scope: the ETH beta, what players touch on day one
 
-Base commit: `fcffee1` (TimbSwap, 14 December 2026). This snapshot replaces `559ebe8` (base `dcdeb3c`). No contract logic has changed since `559ebe8`. The only edit to an existing contract is one comment line in the `TimbYieldVault` header. This snapshot also adds `EligibleTokenRegistry`, and the `GasFaucet` and registry tests, for the light review below.
+Base commit: `fcffee1` (TimbSwap, 14 December 2026). This snapshot replaces `559ebe8` (base `dcdeb3c`). No contract logic has changed since `559ebe8`. The only edits to existing contracts are comment-only: one line in the `TimbYieldVault` header, and the stale "design stub" header in `GasFaucet` (the same wording as TimbSwap `409879e`). This snapshot also adds `EligibleTokenRegistry`, and the `GasFaucet` and registry tests, for the light review below.
 
 This branch removes everything that is not needed to read or test the scoped contracts: the website, keepers, other deploy scripts, farms, governance, vesting and the token layer.
 
@@ -60,7 +60,7 @@ About 493 nSLOC.
 
 | Change | Files |
 |---|---|
-| Comment only: header wording | `TimbYieldVault` (one line) |
+| Comment only: header wording | `TimbYieldVault` (one line); `GasFaucet` (the stale "design stub, unaudited" header, as in TimbSwap `409879e`) |
 | Added for the light review | `EligibleTokenRegistry`; tests `EligibleTokenRegistry`, `GasFaucet`, `GasFaucetMoneyPaths` |
 | Scope split into P0 full, P0 light and deferred | `SCOPE.md` |
 
